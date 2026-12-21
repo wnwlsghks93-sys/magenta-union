@@ -1,0 +1,286 @@
+// ==UserScript==
+// @name Nikke Union Raid -> Google Sheet Sync
+// @namespace http://tampermonkey.net/
+// @version 3.0.0
+// @description 마젠타 유니온 관리기 · 한국 서버 명단 및 전투 기록 동기화
+// @match https://www.blablalink.com/*
+// @noframes
+// @run-at document-idle
+// @grant GM_getValue
+// @grant GM_setValue
+// @grant GM_xmlhttpRequest
+// @connect script.google.com
+// @connect script.googleusercontent.com
+// @connect sg-tools-cdn.blablalink.com
+// @updateURL https://raw.githubusercontent.com/wnwlsghks93-sys/magenta-union/main/magenta.user.js
+// @downloadURL https://raw.githubusercontent.com/wnwlsghks93-sys/magenta-union/main/magenta.user.js
+// ==/UserScript==
+
+(() => {
+'use strict'
+const webapp = 'https://script.google.com/macros/s/AKfycbx0dAhDvQ8aBzAVAK4L9dKpioo2cc956v738KUu9cPwu4Hb_B6dXh130gJ22vBoNtdHmw/exec'
+const teams = ['22623','28506','34618']
+const load = (name, fallback='') => GM_getValue('ure_'+name, fallback)
+const save = (name, value) => GM_setValue('ure_'+name, String(value))
+const fail = message => { throw new Error(message) }
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+const cdn = 'https://sg-tools-cdn.blablalink.com/'
+function request(url, payload) {
+  return new Promise((resolve,reject)=>{
+    const error = () => reject(new Error('연결 실패 · 전송 내역 확인 후 재시도'))
+    GM_xmlhttpRequest({
+      url, method: payload ? 'POST':'GET', timeout:60000, anonymous:true,
+      data: payload ? JSON.stringify(payload):undefined,
+      headers:{'Content-Type':'text/plain;charset=UTF-8'},
+      onerror:error, ontimeout:error, onabort:error,
+      onload(res){
+        if(res.status!==200) return error()
+        try{resolve(JSON.parse(res.responseText))}catch{error()}
+      }
+    })
+  })
+}
+async function api(action,params) {
+  const path = action==='profile'?'ugc/proxy/standalonesite/User/GetUserInfoNew':'game/proxy/Game/'+action
+  const common = {language:'ko',env:'prod',area_id:'global',source:'pc_web',game_id:'16',intl_game_id:'29080',
+    data_statistics_scene:'outer',data_statistics_page_id:'https://www.blablalink.com/shiftyspad',
+    data_statistics_client_type:'pc_web',data_statistics_lang:'ko'}
+  const response = await fetch('https://api.blablalink.com/api/'+path,{
+    method:'POST', credentials:'include', signal:AbortSignal.timeout(20000),
+    headers:{'Content-Type':'application/json','x-common-params':JSON.stringify(common),'x-language':'ko','x-channel-type':'2'},
+    body:JSON.stringify(params)
+  })
+  if(!response.ok) fail('블라링크 연결 실패')
+  const json=await response.json()
+  if(Number(json.code)===1303028 && action==='GetGuildMembers') return {items:[]}
+  if(Number(json.code||0)) fail('블라링크 오류 '+Number(json.code))
+  return json.data??json
+}
+function account(){
+  const panel=document.body.innerText.split(/게임\s*연동/).at(-1)
+  const found=panel.match(/^\s*(.+?)\s*Lv[.]?\s*\d+\s*Korea\s*UID\s*[:：]?\s*(\d+)/i)
+  if(!found||!document.body.innerText.match(/게임\s*연동/)) fail('한국 서버 게임 연동 정보가 보이는 ShiftyPad를 열어 주세요.')
+  return {nick:found[1].trim(), uid:found[2]}
+}
+async function roster(user){
+  const matches=[]
+  for(const guild of teams){
+    const {items}=await api('GetGuildMembers',{nikke_area_id:83,guild_id:guild})
+    if(items==null)continue
+    if(!Array.isArray(items))fail('명단 형식 오류')
+    const people=items.map(person=>{
+      const id=['uid','user_id','role_id','player_id','intl_open_id'].map(k=>person[k])
+        .find(v=>typeof v==='string'||Number.isSafeInteger(v))
+      return {name:String(person.nickname??person.nick??person.name??'').trim(),
+        sync:Number(person.synchro_level??person.sync_level)||0,id:/^\d{1,25}$/.test(id)?String(id):''}
+    })
+    if(!people.some(p=>p.name===user.nick)) continue
+    if(people.length>32||people.some(p=>!p.name)||new Set(people.map(p=>p.name)).size!==people.length) fail('명단 중복 또는 인원 오류')
+    matches.push({people,guild,operator:user.nick})
+  }
+  if(matches.length!==1) fail('소속 확인 실패 · 계정과 동명이인을 확인하세요.')
+  return matches[0]
+}
+function bossFields(b){
+  return {boss:(b.name_localvalues?.ko||'Unknown').split('[')[0].trim(),bossId:b.boss_id||'',iconId:b.icon_id||''}
+}
+function attack(a,season,map){
+  if(!a.nickname||!Array.isArray(a.squad)||!Number.isSafeInteger(Number(a.total_damage))) fail('불완전한 공격 기록')
+  const slots=Array.from({length:5},(_,i)=>a.squad.find(c=>Number(c.slot)===i+1))
+  const levels=slots.map(c=>Number(c?.lv||c?.level)||0)
+  return {...bossFields(a),season,nickname:a.nickname,openid:a.openid||'',totalDamage:Number(a.total_damage),
+    isFinalHit:Boolean(a.is_final_hit),day:Number(a.day??0)+1,difficulty:a.difficulty||0,level:a.level||0,
+    step:a.step||0,element:a.element_id?.[0]||'',levels,syncLv:Math.max(...levels),squadRaw:JSON.stringify(a.squad),
+    chars:slots.map(c=>c?(map[Math.trunc(c.tid/100)]||'Unknown('+c.tid+')'):''),
+    breaks:slots.map(c=>{
+      if(!c)return ''
+      const n=c.tid%100
+      return n>=1&&n<=4?(n-1)+'돌':n>=5&&n<=11?(n-4)+'코강':'?('+n+')'
+    })}
+}
+async function tables(){
+  const urls=new Set([cdn+'rm-58/a7f993363fe3e2df8a4a7e579decc872.json'])
+  for(const entry of globalThis.performance?.getEntriesByType?.('resource')||[]){
+    const file=entry.name.split('?')[0]
+    if(file.startsWith(cdn+'rm-58/')&&/\/[a-f0-9]{32}\.json$/.test(file)&&urls.size<24)urls.add(file)
+  }
+  const seasons=new Map()
+  for(const url of urls){
+    const rows=await request(url).catch(()=>[])
+    if(!Array.isArray(rows))continue
+    for(const s of rows){
+      if(+s?.id>1000000&&+s.id<1001000&&+s.start_ts>0&&+s.end_ts>+s.start_ts&&s.caculate_ts>=s.end_ts)
+        seasons.set(Number(s.id),s)
+    }
+  }
+  return Array.from(seasons.values())
+}
+async function raid(guild,history){
+  const [calendar,profile,names,dictionary]=await Promise.all([
+    tables(),
+    api('profile',{}),
+    request(cdn+'wi-97/ni-77/ffc69c4074f27bc772acbe869127e616.json').catch(()=>[]),
+    request(webapp+'?action=charmap').catch(()=>({}))
+  ])
+  const now=Date.now()/1000
+  const started=calendar.filter(s=>s.start_ts>0&&s.start_ts<=now).sort((a,b)=>b.start_ts-a.start_ts)
+  const current=started[0]
+  if(!current)fail('시즌표 조회 실패 · 레이드 페이지에서 다시 시도하세요.')
+  if(!history&&now>Number(current.caculate_ts))fail('현재 시즌 미확인 · 시즌표는 '+(current.id-1000000)+'차까지입니다. 레이드 페이지에서 새로고침하세요.')
+  const season=Number(current.id)-1000000
+  const id=String(profile.info?.intl_openid||'').replace(/^\d+-/,'')
+  if(!id||!Number.isInteger(season)||season<35)fail('계정 또는 시즌 확인 실패')
+  const map={...dictionary.map}
+  for(const unit of names) if(unit.name_localkey?.name) map[Math.trunc(unit.id/100)]=unit.name_localkey.name
+  if(!Object.keys(map).length)fail('니케 이름을 불러오지 못했어요.')
+  const query={guild_id:guild,intl_open_id:id,nikke_area_id:83}
+  const data={records:[],charMap:map,liveSeasons:[]}
+  const append=(response,n)=>{
+    if(!Array.isArray(response.participate_data)) fail(n+'차 공격 목록 확인 실패')
+    for(const row of response.participate_data)data.records.push(attack(row,n,map))
+  }
+  const ceiling=history?Number(load('seasonLimit'))||season:season
+  if(history){
+    for(let n=35;n<=Math.min(ceiling,now>Number(current.caculate_ts||current.end_ts||0)?season:season-1);n++){
+      status.textContent=n+'차 조회 중'
+      const past=await api('GetUnionRaidDataOfGuildSeason',{area_id:83,guild_id:guild,season_id:String(1000000+n)})
+      if(past.participate_data) append(past,n)
+      await pause(400)
+    }
+  }
+  if(ceiling>=season&&now<=Number(current.caculate_ts||current.end_ts||0)){
+    const live=await api('GetUnionRaidData',query)
+    if(live.season_id&&Number(live.season_id)!==Number(current.id))fail('시즌 불일치')
+    if(live.participate_data?.length){
+      append(live,season)
+      data.liveSeasons.push(season)
+    }
+    const hp=await api('GetUnionRaidLevelInfo',query).catch(()=>null)
+    const entries=hp?.level_info?.flatMap(stage=>(stage.boss_info||[]).map(b=>({
+      ...bossFields(b),difficulty:stage.difficulty,level:stage.level,elementId:b.element_id?.[0]||'',
+      maxHp:Number(b.max_hp)||0,currentHp:Number(b.current_hp)||0
+    })))
+    if(entries?.length)data.bossLevels={entries,season}
+  }
+  if(!data.records.length)fail('공격 기록 없음 · 전송하지 않았어요.')
+  return data
+}
+
+let busy=false, owner='', timer, automatic=false
+async function collect(mode){
+  if(busy)return
+  busy=true
+  status.textContent='소속 확인 중…'
+  try{
+    const me=account()
+    if(owner && owner!==me.uid)fail('계정 변경 감지 · 새로고침하세요.')
+    owner=me.uid
+    const group=await roster(me)
+    const t=teams.indexOf(group.guild)+1
+    if(account().uid!==owner) fail('계정 변경 · 전송 중단')
+    status.textContent=me.nick+' · '+t+'기 · '+group.people.length+'명'
+    if(mode==='check')return
+    const secret=load('mg'+group.guild)
+    if(!/^[0-9a-f]{64}$/.test(secret))fail(t+'기 키를 먼저 저장하세요.')
+    const body=mode==='list'?{records:[]}:await raid(group.guild,mode==='range')
+    const final=account()
+    if(final.uid!==owner||final.nick!==group.operator)fail('계정 변경 · 전송 중단')
+    status.textContent=t+'기 전송 중…'
+    const result=await request(webapp,{...body,magenta:group,secret})
+    const r=result.roster
+    if(!result.ok||!r?.ok||Number(r.count)!==group.people.length)fail('반영 확인 실패 · 기수별 키와 시트 이력을 확인하세요.')
+    const stamp=r.count+'명 · '+r.at
+    save('status'+t,stamp)
+    lines[t].textContent=t+'기 '+stamp
+    status.textContent=t+'기 명단 반영 '+r.count+'명 · 추가 '+r.join+' · 누락 '+r.missing+' · 닉변 '+r.rename+
+      (mode==='list'?'':'\n공격 전송 '+body.records.length+'건 · 신규 '+(result.added||0)+' · 교체 '+(result.replaced||0)+' · 중복 '+(result.skipped||0))
+  }catch(e){
+    status.textContent=e.name==='Error'?e.message:'조회 실패 · 로그인과 네트워크를 확인하세요.'
+    if(automatic)setAuto(false)
+  }finally{busy=false}
+}
+
+const host=document.createElement('aside')
+const panel=host.attachShadow({mode:'closed'})
+document.body.append(host)
+function add(parent,tag,text=''){
+  const node=document.createElement(tag)
+  node.textContent=text
+  parent.append(node)
+  return node
+}
+function button(parent,label,action){
+  const node=add(parent,'button',label)
+  node.type='button'
+  node.onclick=e=>{if(e.isTrusted)action()}
+  return node
+}
+add(panel,'style',':host{all:initial;position:fixed;bottom:14px;right:14px;z-index:2147483646;font:13px/1.6 system-ui;background:#121b2c;color:#eee;border:1px solid #415270;border-radius:12px;padding:12px;width:min(302px,85vw);max-height:84vh;overflow:auto;box-shadow:0 6px 24px #0004} button,input{font:inherit;background:#293e60;color:white;border:0;border-radius:6px;padding:6px;margin:3px;max-width:95%}button,summary{cursor:pointer}button:hover{background:#375782}header{display:flex;align-items:center;justify-content:space-between;font-weight:bold}output{display:block;white-space:pre-line;color:#ffda76;padding:6px 0}div{display:flex}button{flex:1}input{width:120px;min-width:0;background:#0a1322}summary{padding:6px 0}small{display:block;color:#b9cce5}')
+const head=add(panel,'header','마젠타 유니온 관리기 · 3.0')
+const box=add(panel,'section')
+const fold=button(head,'접기',()=>{
+  box.hidden=!box.hidden
+  fold.textContent=box.hidden?'열기':'접기'
+})
+fold.style.flex='none'
+const status=add(box,'output','로그인 후 소속을 확인하세요.')
+const row=add(box,'div')
+button(row,'소속 확인',()=>collect('check'))
+button(row,'명단 동기화',()=>collect('list'))
+const lines={}
+for(let i=1;i<=3;i++) lines[i]=add(box,'small',i+'기 '+load('status'+i,'동기화 전'))
+const settings=add(box,'details')
+add(settings,'summary','기수별 키 설정')
+teams.forEach((guild,index)=>{
+  const key='mg'+guild
+  const line=add(settings,'div')
+  const field=add(line,'input')
+  field.type='password'
+  field.autocomplete='off'
+  field.placeholder=load(key)?'저장됨':guild+' 동기화 키'
+  button(line,(index+1)+'기 키 저장',()=>{
+    const value=field.value.trim()
+    field.value=''
+    if(!/^[a-f0-9]{64}$/.test(value)){status.textContent='키 형식을 확인하세요.';return}
+    save(key,value)
+    field.placeholder='저장됨'
+    status.textContent=(index+1)+'기 키 저장 완료'
+  })
+})
+function numberInput(title,key,min,max,initial){
+  const label=add(box,'label',title)
+  const input=add(label,'input')
+  input.type='number'
+  input.min=min
+  input.max=max
+  input.value=load(key,initial)||initial
+  input.placeholder='자동 탐색'
+  add(box,'br')
+  return input
+}
+const minutes=numberInput('자동 간격(분) ','intervalMin',1,1440,5)
+const limit=numberInput('마지막 시즌 ','seasonLimit',35,999,'')
+if(limit.value==='0')limit.value=''
+const actions=add(box,'div')
+button(actions,'설정 저장',()=>{
+  if(!minutes.value||!minutes.checkValidity()||!limit.checkValidity()){status.textContent='간격 1~1440분, 시즌 35 이상 또는 빈칸';return}
+  save('intervalMin',minutes.value)
+  save('seasonLimit',limit.value||0)
+  if(automatic)setAuto(true)
+  status.textContent='설정 저장 완료'
+})
+const toggle=button(actions,'자동갱신 켜기',()=>setAuto(!automatic))
+function setAuto(enable){
+  clearInterval(timer)
+  automatic=enable
+  save('magentaAuto',enable?1:0)
+  toggle.textContent=enable?'자동갱신 끄기':'자동갱신 켜기'
+  if(enable)timer=setInterval(()=>collect('current'),60000*Math.max(1,Number(load('intervalMin'))||5))
+}
+const manual=add(box,'div')
+button(manual,'현재 시즌 1회',()=>collect('current'))
+button(manual,'시즌 범위 1회',()=>collect('range'))
+add(box,'small','명단과 전투 기록은 마젠타 운영 시트로 전송됩니다. 계정 전환 전 자동갱신을 끄세요.')
+if(load('magentaAuto')==='1'&&location.pathname.startsWith('/shiftyspad'))setAuto(true)
+})()
+
