@@ -6,9 +6,16 @@ async function test(team){
  const guild=perTeam[team-1]
  const row={nickname:'Test',squad:[{tid:101,slot:3,lv:400}],total_damage:50000000000,day:1,difficulty:2,is_final_hit:true}
  const ignored=[{...row,day:0},{...row,difficulty:1},{...row,day:2}]
+ let replay=false
+ const hits=process.env.TEST_HITS?JSON.parse(process.env.TEST_HITS):Array.from({length:91},(_,i)=>i+1)
+ const fixture=hits.map((d,i)=>({...row,nickname:'P'+Math.floor(i/3),total_damage:d}))
  let empty=false,duplicate=false,expired=false
  const api=async(url,request)=>{
   const action=url.split('/').pop(),p=JSON.parse(request.body)
+  if(replay&&action==='GetUnionRaidDataOfGuildSeason'){
+    const season=Number(p.season_id)-1000000
+    return {ok:true,json:async()=>({code:0,data:{season_id:p.season_id,participate_data:season===47?[...ignored,...fixture]:[]}})}
+  }
   const data={
    GetGuildMembers:{items:duplicate||p.guild_id===guild?[{nickname:'Test'}]:[]},
    GetUserInfoNew:{info:{intl_openid:'16-123'}},
@@ -19,7 +26,7 @@ async function test(team){
   return {ok:true,json:async()=>({code:0,data})}
  }
  function send(q){
-  let x=q.url.includes('rm-58')?[{id:1000036,start_ts:1,end_ts:expired?2:4000000000,caculate_ts:expired?3:4000000001}]:q.url.includes('wi-97')?[{id:101,name_localkey:{name:'Unit'}}]:{}
+  let x=q.url.includes('rm-58')?[{id:replay?1000047:1000036,start_ts:1,end_ts:expired?2:4000000000,caculate_ts:expired?3:4000000001}]:q.url.includes('wi-97')?[{id:101,name_localkey:{name:'Unit'}}]:{}
   if(q.method==='POST'){
    posts.push(JSON.parse(q.data));x={ok:true,roster:{ok:true,count:1,at:'now'}}
   }
@@ -46,7 +53,20 @@ async function test(team){
  observed(guild,0,Date.now(),[...ignored,row,{...row,total_damage:11}])
  await run('current');assert.equal(posts.pop().records.length,2)
  assert.equal(run.combine([row,row],guild,1000036,1).length,3)
- expired=true;await run('current');assert.equal(posts.length,3);assert.match(status.textContent,/시즌 미확인/)
+ expired=true;await run('current');assert.deepEqual(posts.pop().records.map(r=>r.season),[36]);storage.ure_seasonLimit='47';await run('preview');assert.match(status.textContent,/S47 검증 · 1명 1타/);assert.equal(posts.length,3)
+ replay=true
+ await run('preview')
+ assert.match(status.textContent,/S47 검증 · 31명 91타/)
+ assert.equal(posts.length,3)
+ if(team===1)console.log(status.textContent)
+ await run('current')
+ const latest=posts.pop()
+ assert.deepEqual(latest.records.map(r=>r.totalDamage),hits)
+ assert.ok(latest.records.every(r=>r.season===47&&r.day===2&&r.difficulty===2))
+ await run('range')
+ const range=posts.pop().records
+ assert.equal(range.filter(r=>r.season===35).length,2)
+ assert.deepEqual(range.filter(r=>r.season===47),latest.records)
  duplicate=true;await run('list');assert.equal(posts.length,3)
  doc.body.innerText=doc.body.innerText.replace('12345678','88888888');await run('list');assert.equal(posts.length,3)
  console.log(team,'OK')
@@ -62,7 +82,7 @@ const settings={ure_mg22623:'a'.repeat(64),ure_intervalMin:'10'}
 new Function('document','GM_getValue','GM_setValue',src)({body:element('body'),createElement:element},(k,v)=>settings[k]??v,(k,v)=>settings[k]=v)
 assert.equal(nodes.find(n=>n.tag==='input').placeholder,'저장됨')
 assert.equal(nodes.filter(n=>n.tag==='input')[3].value,'10')
-assert.equal(nodes.filter(n=>n.tag==='button').length,10)
+assert.equal(nodes.filter(n=>n.tag==='button').length,11)
 const click=name=>nodes.find(n=>n.tag==='button'&&n.textContent===name).onclick({isTrusted:true})
 click('설정 저장')
 click('자동갱신 켜기')

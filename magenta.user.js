@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Nikke Union Raid -> Google Sheet Sync
 // @namespace http://tampermonkey.net/
-// @version 3.1.2
+// @version 3.2.0
 // @description 마젠타 유니온 관리기 · 한국 서버 명단 및 전투 기록 동기화
 // @match https://www.blablalink.com/*
 // @noframes
@@ -68,7 +68,11 @@ function remember(path,body,reply,at){
     if(!Number.isSafeInteger(sid)||sid<0)return
     const key=guild+'/'+sid
     const old=snapshots.get(key)
-    if(!old||old.at<=at)snapshots.set(key,{at,rows:JSON.parse(JSON.stringify(rows))})
+    if(!old||old.at<=at){
+      const fresh=JSON.parse(JSON.stringify(rows))
+      const recent=old&&at-old.at<600000&&old.first>=at-600000
+      snapshots.set(key,{at,first:recent?old.first:at,rows:recent?mergeRows(fresh,old.rows):fresh})
+    }
     if(snapshots.size>20)snapshots.delete(snapshots.keys().next().value)
   }catch{}
 }
@@ -103,21 +107,26 @@ function observe(){
   }
 }
 if(typeof unsafeWindow!=='undefined')try{observe()}catch{}
-function combine(primary,guild,sid,start){
+function mergeRows(primary,incoming){
   const rows=primary.slice()
   const tag=r=>JSON.stringify([r.day,r.difficulty,r.level,r.step,r.nickname,r.boss_id,r.total_damage].map(v=>String(v??'')))
-  for(const key of [guild+'/'+sid,guild+'/0']){
-    const snap=snapshots.get(key)
-    if(!snap||snap.at<start*1000||Date.now()-snap.at>600000)continue
     const counts=new Map()
     for(const row of rows)counts.set(tag(row),(counts.get(tag(row))||0)+1)
     const extra=[]
-    for(const row of snap.rows){
+    for(const row of incoming){
       const k=tag(row)
       if(counts.get(k))counts.set(k,counts.get(k)-1)
       else extra.push(row)
     }
-    rows.push(...extra)
+  return rows.concat(extra)
+}
+function combine(primary,guild,sid,start,includeUndated=true){
+  let rows=primary
+  const keys=[guild+'/'+sid]
+  if(includeUndated)keys.push(guild+'/0')
+  for(const key of keys){
+    const snap=snapshots.get(key)
+    if(snap&&snap.at>=start*1000&&Date.now()-snap.at<=600000)rows=mergeRows(rows,snap.rows)
   }
   return rows
 }
@@ -134,6 +143,7 @@ async function api(action,params) {
   })
   if(!response.ok) fail('블라링크 연결 실패')
   const json=await response.json()
+  if(Number(json.code)===1303028&&action==='GetUnionRaidDataOfGuildSeason')return {participate_data:[]}
   if(Number(json.code)===1303028 && action==='GetGuildMembers') return {items:[]}
   if(Number(json.code||0)) fail('블라링크 오류 '+Number(json.code))
   return json.data??json
@@ -207,10 +217,10 @@ function describeSeason(calendar,now){
   return ['S'+(s.id-1000000)+' · '+state,start+' – '+(start.slice(0,4)===end.slice(0,4)?end.slice(5):end)+' UTC']
 }
 let displayCalendar=()=>{}
-async function raid(guild,history){
+async function raid(guild,history,preview=0){
   const [calendar,profile,names,dictionary]=await Promise.all([
     tables(),
-    api('profile',{}),
+    api('profile',{}).catch(()=>({})),
     request(cdn+'wi-97/ni-77/ffc69c4074f27bc772acbe869127e616.json').catch(()=>[]),
     request(webapp+'?action=charmap').catch(()=>({}))
   ])
@@ -218,53 +228,81 @@ async function raid(guild,history){
   const started=calendar.filter(s=>s.start_ts>0&&s.start_ts<=now).sort((a,b)=>b.start_ts-a.start_ts)
   const current=started[0]
   displayCalendar(calendar)
-  if(!current)fail('시즌표 조회 실패 · 레이드 페이지에서 다시 시도하세요.')
-  if(!history&&now>Number(current.caculate_ts))fail('현재 시즌 미확인 · 시즌표는 '+(current.id-1000000)+'차까지입니다. 레이드 페이지에서 새로고침하세요.')
-  const season=Number(current.id)-1000000
   const id=String(profile.info?.intl_openid||'').replace(/^\d+-/,'')
-  if(!id||!Number.isInteger(season)||season<35)fail('계정 또는 시즌 확인 실패')
   const map={...dictionary.map}
   for(const unit of names) if(unit.name_localkey?.name) map[Math.trunc(unit.id/100)]=unit.name_localkey.name
   if(!Object.keys(map).length)fail('니케 이름을 불러오지 못했어요.')
+  const ceiling=history?Number(load('seasonLimit'))||0:0
+  const active=current&&now<=Number(current.caculate_ts)
+  const known=current?Number(current.id)-1000000:0
+  const forced=Number(preview)
   const query={guild_id:guild,intl_open_id:id,nikke_area_id:83}
   const data={records:[],charMap:map,liveSeasons:[]}
-  const append=(response,n)=>{
-    if(!Array.isArray(response.participate_data)) fail(n+'차 공격 목록 확인 실패')
-    for(const row of response.participate_data)if(dayTwoHard(row))data.records.push(attack(row,n,map))
+  const groups=new Map()
+  let last=0
+  const valid=(res,n)=>{
+    if(res.guild_id&&String(res.guild_id)!==guild)fail('기수 불일치')
+    if(res.season_id&&Number(res.season_id)!==1000000+n)fail('시즌 불일치')
+    if(res.participate_data!=null&&!Array.isArray(res.participate_data))fail('공격 목록 형식 오류')
+    return res.participate_data||[]
   }
-  const ceiling=history?Number(load('seasonLimit'))||season:season
-  if(history){
-    for(let n=35;n<=Math.min(ceiling,now>Number(current.caculate_ts||current.end_ts||0)?season:season-1);n++){
-      status.textContent=n+'차 조회 중'
-      const past=await api('GetUnionRaidDataOfGuildSeason',{area_id:83,guild_id:guild,season_id:String(1000000+n)})
-      if(past.participate_data) append(past,n)
-      await pause(400)
-    }
-  }
-  if(ceiling>=season&&now<=Number(current.caculate_ts||current.end_ts||0)){
-    const live=await api('GetUnionRaidData',query).catch(error=>{
-      if(!combine([],guild,current.id,current.start_ts).length)throw error
+  async function archive(n){
+    const answer=await api('GetUnionRaidDataOfGuildSeason',{guild_id:guild,area_id:83,season_id:String(1000000+n)}).catch(err=>{
+      if(!combine([],guild,1000000+n,0,false).length)throw err
       return {}
     })
-    if(live.guild_id&&String(live.guild_id)!==guild)fail('기수 불일치')
-    if(live.season_id&&Number(live.season_id)!==Number(current.id))fail('시즌 불일치')
-    const primary=Array.isArray(live.participate_data)?live.participate_data.filter(dayTwoHard):(live.participate_data??[])
-    if(!Array.isArray(primary))fail('공격 목록 형식 오류')
-    status.textContent=season+'차 Day 2 HARD 직접 조회 '+primary.length+'건'
-    const joined=combine(primary,guild,current.id,current.start_ts)
-    if(joined.length){
-      append({participate_data:joined},season)
-      pageCount=joined.length-primary.length
-      status.textContent='화면 보충 '+pageCount+'건 · 합계 '+joined.length+'건'
-      if(primary.length)data.liveSeasons.push(season)
-    }
-    const hp=await api('GetUnionRaidLevelInfo',query).catch(()=>null)
-    const entries=hp?.level_info?.filter(stage=>Number(stage.difficulty)===2).flatMap(stage=>(stage.boss_info||[]).map(b=>({
-      ...bossFields(b),difficulty:stage.difficulty,level:stage.level,elementId:b.element_id?.[0]||'',
-      maxHp:Number(b.max_hp)||0,currentHp:Number(b.current_hp)||0
-    })))
-    if(entries?.length)data.bossLevels={entries,season}
+    const rows=valid(answer,n)
+    if(rows.length)last=Math.max(n,last)
+    const hard=rows.filter(dayTwoHard)
+    const saved=combine(hard,guild,1000000+n,0,false)
+    if(saved.length)groups.set(n,saved)
+    status.textContent='S'+n+' 종료 시즌 · '+saved.length+'타'
+    return rows.length>0
   }
+  if(forced){
+    if(!active||forced!==known)await archive(forced)
+  }else if(history||!known){
+    let empty=0
+    const end=Math.min(115,ceiling||115,active?known-1:115)
+    for(let n=35;n<=end;n++){
+      if(account().uid!==owner)fail('계정 변경 · 수집 중단')
+      empty=await archive(n)?0:empty+1
+      if(empty>=12&&n>=known&&!ceiling)break
+      if(n<end)await pause(400)
+    }
+  }else if(!active){
+    await archive(known)
+  }
+  const latest=Math.max(known,last)
+  if((!forced||forced===known)&&(!ceiling||ceiling>=latest||forced)){
+    const live=id?await api('GetUnionRaidData',query).catch(()=>null):null
+    const explicit=Number(live?.season_id||0)-1000000
+    const n=explicit>0?explicit:latest
+    if(n>=35&&Number.isInteger(n)&&(!forced||forced===n)&&(!ceiling||n<=ceiling)){
+      const directRows=valid(live||{},n).filter(dayTwoHard)
+      const prior=groups.get(n)||[]
+      // When a season is over, an undated current feed may already belong to the next season.
+      const confirmed=explicit>0||(active&&n===known)
+      const start=calendar.find(s=>Number(s.id)===1000000+n)?.start_ts||0
+      const combined=combine(confirmed?directRows:[],guild,1000000+n,start,active&&known===n)
+      const joined=mergeRows(combined,prior)
+      pageCount=combined.length-(confirmed?directRows.length:0)
+      if(!confirmed&&directRows.length)status.textContent='시즌 번호 없는 최신 응답은 제외 · 종료 기록 기준'
+      if(joined.length)groups.set(n,joined)
+      status.textContent='S'+n+' 직접 '+(confirmed?directRows.length:0)+' · 화면 보충 '+pageCount+' · 합계 '+joined.length+'타'
+      if(confirmed&&directRows.length&&active&&known===n){
+        data.liveSeasons.push(n)
+        const hp=await api('GetUnionRaidLevelInfo',query).catch(()=>null)
+        const entries=hp?.level_info?.filter(stage=>Number(stage.difficulty)===2).flatMap(stage=>(stage.boss_info||[]).map(b=>({
+          ...bossFields(b),difficulty:stage.difficulty,level:stage.level,elementId:b.element_id?.[0]||'',
+          maxHp:Number(b.max_hp)||0,currentHp:Number(b.current_hp)||0
+        })))
+        if(entries?.length)data.bossLevels={entries,season:n}
+      }
+      if(!live&&!joined.length&&!history)fail('현재 시즌 조회 실패 · 레이드 화면에서 다시 시도하세요.')
+    }
+  }
+  for(const [n,rows] of groups)for(const row of rows)data.records.push(attack(row,n,map))
   if(!data.records.length)return null
   return data
 }
@@ -275,7 +313,7 @@ async function collect(mode){
   if(busy){status.textContent='이미 실행 중입니다.';return}
   busy=true
   pageCount=0
-  status.textContent=({check:'소속 확인',list:'명단 동기화',current:'현재 시즌',range:'시즌 범위'})[mode]+' 시작'
+  status.textContent=({check:'소속 확인',list:'명단 동기화',preview:'시즌 검증',current:'현재 시즌',range:'시즌 범위'})[mode]+' 시작'
   try{
     const me=account()
     if(owner && owner!==me.uid)fail('계정 변경 감지 · 새로고침하세요.')
@@ -285,6 +323,17 @@ async function collect(mode){
     if(account().uid!==owner) fail('계정 변경 · 전송 중단')
     status.textContent=me.nick+' · '+t+'기 · '+group.people.length+'명'
     if(mode==='check'){displayCalendar();return}
+    if(mode==='preview'){
+      const n=Number(load('seasonLimit'))||0
+      const result=await raid(group.guild,false,n)
+      if(account().uid!==owner)fail('계정 변경 · 검증 중단')
+      const all=result?.records||[]
+      const target=n||Math.max(0,...all.map(r=>r.season))
+      const selected=all.filter(r=>r.season===target)
+      const sum=selected.reduce((a,r)=>a+r.totalDamage,0)
+      status.textContent=(target?'S'+target:'최신')+' 검증 · '+new Set(selected.map(r=>r.nickname)).size+'명 '+selected.length+'타 · '+sum.toLocaleString('ko-KR')+' · 전송 없음'
+      return
+    }
     const secret=load('mg'+group.guild)
     if(!/^[0-9a-f]{64}$/.test(secret))fail(t+'기 키를 먼저 저장하세요.')
     const body=mode==='list'?{records:[]}:await raid(group.guild,mode==='range')
@@ -360,7 +409,7 @@ aside{display:block;margin-top:8px}
 `)
 const card=add(panel,'article')
 const head=add(card,'header','마젠타 유니온 관리기')
-add(head,'span','v3.1.2')
+add(head,'span','v3.2.0')
 const box=add(card,'section')
 const fold=button(head,'−',()=>{
   box.hidden=!box.hidden
@@ -459,6 +508,9 @@ const toggle=button(actions,'자동갱신 켜기',()=>setAuto(!automatic))
 const manual=add(box,'div')
 button(manual,'현재 시즌 1회',()=>collect('current'))
 button(manual,'시즌 범위 1회',()=>collect('range'))
+const verify=button(box,'시즌 검증 · 전송 없음',()=>collect('preview'))
+verify.style.marginTop='7px'
+verify.title='저장한 마지막 시즌만 조회합니다. 빈칸은 최신 시즌입니다.'
 const logTitle=add(box,'footer','실행 로그')
 const badge=add(logTitle,'span')
 function refreshBadge(){
