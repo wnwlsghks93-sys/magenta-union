@@ -24,13 +24,23 @@ async function test(team){
   }
   q.onload({status:200,responseText:JSON.stringify(x)})
  }
- const run=new Function('document','GM_getValue','GM_setValue','GM_xmlhttpRequest','fetch','status','lines',src.slice(src.indexOf("'use strict'"),src.indexOf('const host='))+';return collect')(doc,(k,v)=>storage[k]??v,(k,v)=>storage[k]=v,send,api,status,{[team]:{}})
+ const run=new Function('document','GM_getValue','GM_setValue','GM_xmlhttpRequest','fetch','out','info',src.slice(src.indexOf("'use strict'"),src.indexOf('function mount()'))+';status=arguments[5];lines=arguments[6];return Object.assign(collect,{remember,combine,raidURL})')(doc,(k,v)=>storage[k]??v,(k,v)=>storage[k]=v,send,api,status,{[team]:{}})
  await run('check');assert.match(status.textContent,new RegExp(team+'기'))
  await run('list');assert.equal(posts.length,0)
  storage['ure_mg'+guild]='a'.repeat(64)
  await run('list');assert.equal(posts[0].magenta.guild,guild);assert.equal(posts[0].records.length,0)
  await run('current');assert.equal(posts[1].records[0].chars[2],'Unit');assert.equal(posts[1].records[0].totalDamage,5e10)
  await run('range');assert.deepEqual(posts[2].records.map(r=>r.season),[35,36])
+ const path=run.raidURL('https://api.blablalink.com/api/game/proxy/Game/GetUnionRaidData')
+ assert.ok(path)
+ const observed=(g,s,time,records)=>run.remember(path,JSON.stringify({guild_id:g,season_id:s,nikke_area_id:83}),{data:{participate_data:records}},time)
+ observed('00000',0,Date.now(),[row])
+ observed(guild,1000035,Date.now(),[row,row])
+ observed(guild,0,Date.now()-700000,[row,row])
+ assert.equal(run.combine([row],guild,1000036,1).length,1)
+ observed(guild,0,Date.now(),[row,{...row,total_damage:11}])
+ await run('current');assert.equal(posts.pop().records.length,2)
+ assert.equal(run.combine([row,row],guild,1000036,1).length,3)
  expired=true;await run('current');assert.equal(posts.length,3);assert.match(status.textContent,/시즌 미확인/)
  duplicate=true;await run('list');assert.equal(posts.length,3)
  doc.body.innerText=doc.body.innerText.replace('12345678','88888888');await run('list');assert.equal(posts.length,3)
@@ -49,3 +59,19 @@ assert.equal(nodes.find(n=>n.tag==='input').placeholder,'저장됨')
 assert.equal(nodes.filter(n=>n.tag==='input')[3].value,'10')
 assert.equal(nodes.filter(n=>n.tag==='button').length,10)
 console.log('Panel OK')
+async function transport(){
+ const page={fetch:async()=>({clone:()=>({json:async()=>({data:{participate_data:[{nickname:'mock'}]}})})}),XMLHttpRequest:class{
+ open(){} addEventListener(k,fn){this.done=fn} send(){this.status=200;this.responseType='json';this.response={data:{participate_data:[{nickname:'xhr'}]}};this.done()}
+ }}
+ const combine=new Function('unsafeWindow',src.slice(src.indexOf("'use strict'"),src.indexOf('async function api'))+';return combine')(page)
+ const url='https://api.blablalink.com/api/game/proxy/Game/GetUnionRaidData'
+ const body=JSON.stringify({guild_id:'22623',nikke_area_id:83})
+ await page.fetch(url,{body});await new Promise(resolve=>setImmediate(resolve))
+ assert.equal(combine([],'22623',1000036,1)[0].nickname,'mock')
+ const xhr=new page.XMLHttpRequest()
+ xhr.open('POST',url);xhr.send(body)
+ assert.equal(combine([],'22623',1000036,1)[0].nickname,'xhr')
+ assert.equal(combine([],'28506',1000036,1).length,0)
+ console.log('fetch + XHR OK')
+}
+transport()
