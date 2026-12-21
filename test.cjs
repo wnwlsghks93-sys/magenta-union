@@ -49,7 +49,7 @@ async function test(team){
 Promise.all([1,2,3].map(test))
 const nodes=[]
 function element(tag){
- const el={tag,append(){},attachShadow(){return element('root')},style:{},checkValidity(){return true}}
+ const el={tag,append(child){this.firstChild??=child},attachShadow(){return element('root')},style:{},checkValidity(){return true}}
  nodes.push(el)
  return el
 }
@@ -58,7 +58,16 @@ new Function('document','GM_getValue','GM_setValue',src)({body:element('body'),c
 assert.equal(nodes.find(n=>n.tag==='input').placeholder,'저장됨')
 assert.equal(nodes.filter(n=>n.tag==='input')[3].value,'10')
 assert.equal(nodes.filter(n=>n.tag==='button').length,10)
-console.log('Panel OK')
+const click=name=>nodes.find(n=>n.tag==='button'&&n.textContent===name).onclick({isTrusted:true})
+click('설정 저장')
+click('자동갱신 켜기')
+click('자동갱신 끄기')
+const log=nodes.find(n=>n.tag==='pre')
+assert.match(log.textContent,/설정 저장 완료/)
+assert.match(log.textContent,/ON · 10분/)
+assert.match(log.textContent,/OFF · 10분/)
+assert.ok(!log.textContent.includes(settings.ure_mg22623))
+console.log('Panel + log OK')
 async function transport(){
  const page={fetch:async()=>({clone:()=>({json:async()=>({data:{participate_data:[{nickname:'mock'}]}})})}),XMLHttpRequest:class{
  open(){} addEventListener(k,fn){this.done=fn} send(){this.status=200;this.responseType='json';this.response={data:{participate_data:[{nickname:'xhr'}]}};this.done()}

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Nikke Union Raid -> Google Sheet Sync
 // @namespace http://tampermonkey.net/
-// @version 3.1.0
+// @version 3.1.1
 // @description 마젠타 유니온 관리기 · 한국 서버 명단 및 전투 기록 동기화
 // @match https://www.blablalink.com/*
 // @noframes
@@ -237,10 +237,12 @@ async function raid(guild,history){
     if(live.season_id&&Number(live.season_id)!==Number(current.id))fail('시즌 불일치')
     const primary=live.participate_data??[]
     if(!Array.isArray(primary))fail('공격 목록 형식 오류')
+    status.textContent=season+'차 직접 조회 '+primary.length+'건'
     const joined=combine(primary,guild,current.id,current.start_ts)
     if(joined.length){
       append({participate_data:joined},season)
       pageCount=joined.length-primary.length
+      status.textContent='화면 보충 '+pageCount+'건 · 합계 '+joined.length+'건'
       if(primary.length)data.liveSeasons.push(season)
     }
     const hp=await api('GetUnionRaidLevelInfo',query).catch(()=>null)
@@ -257,10 +259,10 @@ async function raid(guild,history){
 let status,lines,setAuto,pageCount=0
 let busy=false, owner='', timer, automatic=false
 async function collect(mode){
-  if(busy)return
+  if(busy){status.textContent='이미 실행 중입니다.';return}
   busy=true
   pageCount=0
-  status.textContent='소속 확인 중…'
+  status.textContent=({check:'소속 확인',list:'명단 동기화',current:'현재 시즌',range:'시즌 범위'})[mode]+' 시작'
   try{
     const me=account()
     if(owner && owner!==me.uid)fail('계정 변경 감지 · 새로고침하세요.')
@@ -306,20 +308,81 @@ function button(parent,label,action){
   node.onclick=e=>{if(e.isTrusted)action()}
   return node
 }
-add(panel,'style',':host{all:initial;position:fixed;bottom:14px;right:14px;z-index:2147483646;font:13px/1.6 system-ui;background:#121b2c;color:#eee;border:1px solid #415270;border-radius:12px;padding:12px;width:min(302px,85vw);max-height:84vh;overflow:auto;box-shadow:0 6px 24px #0004} button,input{font:inherit;background:#293e60;color:white;border:0;border-radius:6px;padding:6px;margin:3px;max-width:95%}button,summary{cursor:pointer}button:hover{background:#375782}header{display:flex;align-items:center;justify-content:space-between;font-weight:bold}output{display:block;white-space:pre-line;color:#ffda76;padding:6px 0}div{display:flex}button{flex:1}input{width:120px;min-width:0;background:#0a1322}summary{padding:6px 0}small{display:block;color:#b9cce5}')
-const head=add(panel,'header','마젠타 유니온 관리기 · 3.1')
-const box=add(panel,'section')
-const fold=button(head,'접기',()=>{
+add(panel,'style',`
+:host{all:initial!important;position:fixed!important;right:12px!important;bottom:12px!important;z-index:2147483646!important;display:block!important;width:min(316px,calc(100vw - 24px))!important}
+*{box-sizing:border-box}
+article{font:13px/1.45 "Malgun Gothic",system-ui,sans-serif;color:#eff4ff;background:#141e30;border:1px solid #384963;border-radius:14px;padding:14px;max-height:calc(100vh - 24px);overflow:auto;box-shadow:0 10px 36px #02071759;scrollbar-width:thin;color-scheme:dark}
+header,footer,small{display:flex;align-items:center;justify-content:space-between;gap:6px}
+header{font-size:14px;font-weight:700}
+header span{color:#a9c5ff;font:600 11px system-ui;margin-right:auto}
+div{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:7px}
+button,input{font:inherit;font-size:12px;min-width:0;width:100%;height:33px;border-radius:7px;border:1px solid transparent;padding:0 6px;color:#f4f7ff}
+button,summary{cursor:pointer}
+button{background:#344563;font-weight:bold}
+button:hover{filter:brightness(1.18)}
+button:active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #90c5ff;outline-offset:1px}
+header button{width:28px;height:26px;font:18px/1 system-ui}
+.primary{background:#3068e7}
+.toggle{background:#634247}
+.active{background:#18685e}
+output{display:block;margin:12px 0 9px;color:#ffda79;font-weight:bold;overflow-wrap:anywhere}
+small{font-size:12px;color:#ced9ec;margin-top:5px;font-variant-numeric:tabular-nums}
+small span{color:#a8bad6;font-size:11px}
+section>small:first-of-type{margin-top:12px}
+details{margin:10px 0;padding:9px 0;border-block:1px solid #304059}
+summary{color:#c7d5ec;font-size:12px}
+details div{grid-template-columns:1fr 88px}
+label,aside{color:#adbfda;font-size:11px}
+input{display:block;background:#0b1424;border-color:#384a65;margin-top:4px;padding:0 9px}
+details input{margin:0}
+footer{font-weight:bold;margin:12px 0 6px;font-size:12px}
+footer span{font-size:11px;color:#ffcf73}
+pre{height:112px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#08111f;border:1px solid #2b3e5d;border-radius:8px;margin:0;padding:8px;font:11px/1.65 "Malgun Gothic",system-ui;color:#dce8ff;scrollbar-width:thin}
+aside{display:block;margin-top:8px}
+`)
+const card=add(panel,'article')
+const head=add(card,'header','마젠타 유니온 관리기')
+add(head,'span','v3.1.1')
+const box=add(card,'section')
+const fold=button(head,'−',()=>{
   box.hidden=!box.hidden
-  fold.textContent=box.hidden?'열기':'접기'
+  fold.textContent=box.hidden?'+':'−'
+  fold.title=box.hidden?'열기':'접기'
 })
-fold.style.flex='none'
-status=add(box,'output','로그인 후 소속을 확인하세요.')
+fold.title='접기'
+const identityLine=add(box,'output','소속을 확인해 주세요.')
+let logBox
+const historyLines=[]
+function writeLog(message){
+  const time=new Date().toTimeString().slice(0,8)
+  const safe=String(message).replace(/[a-f0-9]{32,}/gi,'[숨김]')
+  historyLines.push(time+'  '+safe)
+  if(historyLines.length>80)historyLines.shift()
+  if(logBox){
+    logBox.textContent=historyLines.join('\n')
+    logBox.scrollTop=logBox.scrollHeight
+  }
+}
+status={set textContent(message){
+  if(/^.+ · [123]기 · \d+명$/.test(message))identityLine.textContent=message
+  if(message.startsWith('계정 변경')||message.startsWith('소속 확인 실패')||message.startsWith('한국 서버'))identityLine.textContent='소속을 다시 확인해 주세요.'
+  writeLog(message)
+}}
 const row=add(box,'div')
 button(row,'소속 확인',()=>collect('check'))
-button(row,'명단 동기화',()=>collect('list'))
+button(row,'명단 동기화',()=>collect('list')).className='primary'
 lines={}
-for(let i=1;i<=3;i++) lines[i]=add(box,'small',i+'기 '+load('status'+i,'동기화 전'))
+for(let i=1;i<=3;i++){
+  const line=add(box,'small')
+  const count=add(line,'b'),date=add(line,'span')
+  lines[i]={set textContent(text){
+    const [n,at]=text.split(' · ')
+    count.textContent=n
+    date.textContent=at||''
+  }}
+  lines[i].textContent=i+'기 '+load('status'+i,'동기화 전')
+}
 const settings=add(box,'details')
 add(settings,'summary','기수별 키 설정')
 teams.forEach((guild,index)=>{
@@ -338,15 +401,16 @@ teams.forEach((guild,index)=>{
     status.textContent=(index+1)+'기 키 저장 완료'
   })
 })
+const fields=add(box,'div')
 function numberInput(title,key,min,max,initial){
-  const label=add(box,'label',title)
+  const label=add(fields,'label',title)
   const input=add(label,'input')
   input.type='number'
   input.min=min
   input.max=max
   input.value=load(key,initial)||initial
   input.placeholder='자동 탐색'
-  add(box,'br')
+
   return input
 }
 const minutes=numberInput('자동 간격(분) ','intervalMin',1,1440,5)
@@ -358,20 +422,33 @@ button(actions,'설정 저장',()=>{
   save('intervalMin',minutes.value)
   save('seasonLimit',limit.value||0)
   if(automatic)setAuto(true)
+  refreshBadge()
   status.textContent='설정 저장 완료'
 })
+actions.firstChild.className='primary'
 const toggle=button(actions,'자동갱신 켜기',()=>setAuto(!automatic))
+const manual=add(box,'div')
+button(manual,'현재 시즌 1회',()=>collect('current'))
+button(manual,'시즌 범위 1회',()=>collect('range'))
+const logTitle=add(box,'footer','실행 로그')
+const badge=add(logTitle,'span')
+function refreshBadge(){
+  badge.textContent='자동갱신 '+(automatic?'ON':'OFF')+' · '+(load('intervalMin')||5)+'분'
+  toggle.className=automatic?'active':'toggle'
+}
 setAuto=function(enable){
   clearInterval(timer)
   automatic=enable
   save('magentaAuto',enable?1:0)
   toggle.textContent=enable?'자동갱신 끄기':'자동갱신 켜기'
+  refreshBadge()
+  writeLog(badge.textContent)
   if(enable)timer=setInterval(()=>collect('current'),60000*Math.max(1,Number(load('intervalMin'))||5))
 }
-const manual=add(box,'div')
-button(manual,'현재 시즌 1회',()=>collect('current'))
-button(manual,'시즌 범위 1회',()=>collect('range'))
-add(box,'small','명단과 전투 기록은 마젠타 운영 시트로 전송됩니다. 계정 전환 전 자동갱신을 끄세요.')
+logBox=add(box,'pre')
+refreshBadge()
+writeLog('관리기 준비 완료')
+add(box,'aside','명단과 전투 기록은 마젠타 운영 시트로 전송됩니다. 계정 전환 전 자동갱신을 끄세요.')
 if(load('magentaAuto')==='1'&&location.pathname.startsWith('/shiftyspad'))setAuto(true)
 }
 if(document.body)mount()
