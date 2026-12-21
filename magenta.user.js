@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name Nikke Union Raid -> Google Sheet Sync
 // @namespace http://tampermonkey.net/
-// @version 3.1.1
+// @version 3.1.2
 // @description 마젠타 유니온 관리기 · 한국 서버 명단 및 전투 기록 동기화
 // @match https://www.blablalink.com/*
 // @noframes
@@ -44,6 +44,8 @@ function request(url, payload) {
 // Only the two Blablalink raid responses are eligible. Never read request headers.
 const page=typeof unsafeWindow==='undefined'?globalThis:unsafeWindow
 const direct=fetch.bind(globalThis)
+// Blablalink numbers days from zero. The sheet receives one-based days.
+const dayTwoHard=r=>Number(r?.day)===1&&Number(r?.difficulty)===2
 const snapshots=new Map()
 function raidURL(value){
   try{
@@ -55,7 +57,7 @@ function remember(path,body,reply,at){
   try{
     const args=JSON.parse(body)
     const data=reply.data
-    const rows=data?.participate_data
+    const rows=Array.isArray(data?.participate_data)?data.participate_data.filter(dayTwoHard):[]
     const guild=String(args.guild_id)
     const sid=Number(args.season_id||data?.season_id||0)
     if(!teams.includes(guild)||Number(args.nikke_area_id??args.area_id)!==83||
@@ -169,7 +171,7 @@ function attack(a,season,map){
   const slots=Array.from({length:5},(_,i)=>a.squad.find(c=>Number(c.slot)===i+1))
   const levels=slots.map(c=>Number(c?.lv||c?.level)||0)
   return {...bossFields(a),season,nickname:a.nickname,openid:a.openid||'',totalDamage:Number(a.total_damage),
-    isFinalHit:Boolean(a.is_final_hit),day:Number(a.day??0)+1,difficulty:a.difficulty||0,level:a.level||0,
+    isFinalHit:Boolean(a.is_final_hit),day:Number(a.day??0)+1,difficulty:Number(a.difficulty),level:a.level||0,
     step:a.step||0,element:a.element_id?.[0]||'',levels,syncLv:Math.max(...levels),squadRaw:JSON.stringify(a.squad),
     chars:slots.map(c=>c?(map[Math.trunc(c.tid/100)]||'Unknown('+c.tid+')'):''),
     breaks:slots.map(c=>{
@@ -195,6 +197,16 @@ async function tables(){
   }
   return Array.from(seasons.values())
 }
+function describeSeason(calendar,now){
+  const rows=calendar.slice().sort((a,b)=>a.start_ts-b.start_ts)
+  const s=rows.filter(r=>r.start_ts<=now).at(-1)||rows[0]
+  if(!s)return ['시즌 미확인','레이드 화면을 열고 소속을 확인하세요.']
+  const date=t=>new Date(t*1000).toISOString().slice(0,16).replace('T',' ').replaceAll('-','.')
+  const start=date(s.start_ts),end=date(s.end_ts)
+  const state=now<s.start_ts?'예정':now<=s.end_ts?'진행 중':now<=s.caculate_ts?'정산 중':'종료'
+  return ['S'+(s.id-1000000)+' · '+state,start+' – '+(start.slice(0,4)===end.slice(0,4)?end.slice(5):end)+' UTC']
+}
+let displayCalendar=()=>{}
 async function raid(guild,history){
   const [calendar,profile,names,dictionary]=await Promise.all([
     tables(),
@@ -205,6 +217,7 @@ async function raid(guild,history){
   const now=Date.now()/1000
   const started=calendar.filter(s=>s.start_ts>0&&s.start_ts<=now).sort((a,b)=>b.start_ts-a.start_ts)
   const current=started[0]
+  displayCalendar(calendar)
   if(!current)fail('시즌표 조회 실패 · 레이드 페이지에서 다시 시도하세요.')
   if(!history&&now>Number(current.caculate_ts))fail('현재 시즌 미확인 · 시즌표는 '+(current.id-1000000)+'차까지입니다. 레이드 페이지에서 새로고침하세요.')
   const season=Number(current.id)-1000000
@@ -217,7 +230,7 @@ async function raid(guild,history){
   const data={records:[],charMap:map,liveSeasons:[]}
   const append=(response,n)=>{
     if(!Array.isArray(response.participate_data)) fail(n+'차 공격 목록 확인 실패')
-    for(const row of response.participate_data)data.records.push(attack(row,n,map))
+    for(const row of response.participate_data)if(dayTwoHard(row))data.records.push(attack(row,n,map))
   }
   const ceiling=history?Number(load('seasonLimit'))||season:season
   if(history){
@@ -235,9 +248,9 @@ async function raid(guild,history){
     })
     if(live.guild_id&&String(live.guild_id)!==guild)fail('기수 불일치')
     if(live.season_id&&Number(live.season_id)!==Number(current.id))fail('시즌 불일치')
-    const primary=live.participate_data??[]
+    const primary=Array.isArray(live.participate_data)?live.participate_data.filter(dayTwoHard):(live.participate_data??[])
     if(!Array.isArray(primary))fail('공격 목록 형식 오류')
-    status.textContent=season+'차 직접 조회 '+primary.length+'건'
+    status.textContent=season+'차 Day 2 HARD 직접 조회 '+primary.length+'건'
     const joined=combine(primary,guild,current.id,current.start_ts)
     if(joined.length){
       append({participate_data:joined},season)
@@ -246,13 +259,13 @@ async function raid(guild,history){
       if(primary.length)data.liveSeasons.push(season)
     }
     const hp=await api('GetUnionRaidLevelInfo',query).catch(()=>null)
-    const entries=hp?.level_info?.flatMap(stage=>(stage.boss_info||[]).map(b=>({
+    const entries=hp?.level_info?.filter(stage=>Number(stage.difficulty)===2).flatMap(stage=>(stage.boss_info||[]).map(b=>({
       ...bossFields(b),difficulty:stage.difficulty,level:stage.level,elementId:b.element_id?.[0]||'',
       maxHp:Number(b.max_hp)||0,currentHp:Number(b.current_hp)||0
     })))
     if(entries?.length)data.bossLevels={entries,season}
   }
-  if(!data.records.length)fail('공격 기록 없음 · 전송하지 않았어요.')
+  if(!data.records.length)return null
   return data
 }
 
@@ -271,10 +284,11 @@ async function collect(mode){
     const t=teams.indexOf(group.guild)+1
     if(account().uid!==owner) fail('계정 변경 · 전송 중단')
     status.textContent=me.nick+' · '+t+'기 · '+group.people.length+'명'
-    if(mode==='check')return
+    if(mode==='check'){displayCalendar();return}
     const secret=load('mg'+group.guild)
     if(!/^[0-9a-f]{64}$/.test(secret))fail(t+'기 키를 먼저 저장하세요.')
     const body=mode==='list'?{records:[]}:await raid(group.guild,mode==='range')
+    if(!body){status.textContent='Day 2 HARD 0건 · 전송 생략';return}
     const final=account()
     if(final.uid!==owner||final.nick!==group.operator)fail('계정 변경 · 전송 중단')
     status.textContent=t+'기 전송 중…'
@@ -326,7 +340,10 @@ header button{width:28px;height:26px;font:18px/1 system-ui}
 .primary{background:#3068e7}
 .toggle{background:#634247}
 .active{background:#18685e}
-output{display:block;margin:12px 0 9px;color:#ffda79;font-weight:bold;overflow-wrap:anywhere}
+.season{background:#0c1628;padding:9px 10px;border-radius:8px;gap:4px;grid-template-columns:1fr auto;align-items:center}
+.season strong{font-size:11px;color:#ffb6a6}
+time{grid-column:1/-1;font:11px/1.5 system-ui;color:#bfcee4}
+output{display:block;margin:9px 0 9px;color:#ffda79;font-weight:bold;overflow-wrap:anywhere}
 small{font-size:12px;color:#ced9ec;margin-top:5px;font-variant-numeric:tabular-nums}
 small span{color:#a8bad6;font-size:11px}
 section>small:first-of-type{margin-top:12px}
@@ -343,7 +360,7 @@ aside{display:block;margin-top:8px}
 `)
 const card=add(panel,'article')
 const head=add(card,'header','마젠타 유니온 관리기')
-add(head,'span','v3.1.1')
+add(head,'span','v3.1.2')
 const box=add(card,'section')
 const fold=button(head,'−',()=>{
   box.hidden=!box.hidden
@@ -351,6 +368,18 @@ const fold=button(head,'−',()=>{
   fold.title=box.hidden?'열기':'접기'
 })
 fold.title='접기'
+const seasonBar=add(box,'div')
+seasonBar.className='season'
+const seasonName=add(seasonBar,'b','시즌 확인 중…')
+add(seasonBar,'strong','Day 2 HARD')
+const period=add(seasonBar,'time')
+let sequence=0
+displayCalendar=async calendar=>{
+  const token=++sequence
+  const info=describeSeason(calendar||await tables().catch(()=>[]),Date.now()/1000)
+  if(token===sequence)[seasonName.textContent,period.textContent]=info
+}
+if(typeof GM_xmlhttpRequest==='function')displayCalendar()
 const identityLine=add(box,'output','소속을 확인해 주세요.')
 let logBox
 const historyLines=[]

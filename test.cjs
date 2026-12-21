@@ -4,16 +4,17 @@ const perTeam=['22623','28506','34618']
 async function test(team){
  const storage={},posts=[],status={},doc={body:{innerText:'게임 연동\nTest\nLv.123\nKorea UID: 12345678'}}
  const guild=perTeam[team-1]
- const row={nickname:'Test',squad:[{tid:101,slot:3,lv:400}],total_damage:50000000000,day:1,is_final_hit:true}
- let duplicate=false,expired=false
+ const row={nickname:'Test',squad:[{tid:101,slot:3,lv:400}],total_damage:50000000000,day:1,difficulty:2,is_final_hit:true}
+ const ignored=[{...row,day:0},{...row,difficulty:1},{...row,day:2}]
+ let empty=false,duplicate=false,expired=false
  const api=async(url,request)=>{
   const action=url.split('/').pop(),p=JSON.parse(request.body)
   const data={
    GetGuildMembers:{items:duplicate||p.guild_id===guild?[{nickname:'Test'}]:[]},
    GetUserInfoNew:{info:{intl_openid:'16-123'}},
-   GetUnionRaidData:{participate_data:[row]},
-   GetUnionRaidLevelInfo:{level_info:[]},
-   GetUnionRaidDataOfGuildSeason:{participate_data:[row]}
+   GetUnionRaidData:{participate_data:empty?ignored:[...ignored,row]},
+   GetUnionRaidLevelInfo:{level_info:[1,2].map(difficulty=>({difficulty,boss_info:[{}]}))},
+   GetUnionRaidDataOfGuildSeason:{participate_data:empty?ignored:[...ignored,row]}
   }[action]
   return {ok:true,json:async()=>({code:0,data})}
  }
@@ -24,13 +25,17 @@ async function test(team){
   }
   q.onload({status:200,responseText:JSON.stringify(x)})
  }
- const run=new Function('document','GM_getValue','GM_setValue','GM_xmlhttpRequest','fetch','out','info',src.slice(src.indexOf("'use strict'"),src.indexOf('function mount()'))+';status=arguments[5];lines=arguments[6];return Object.assign(collect,{remember,combine,raidURL})')(doc,(k,v)=>storage[k]??v,(k,v)=>storage[k]=v,send,api,status,{[team]:{}})
+ const run=new Function('document','GM_getValue','GM_setValue','GM_xmlhttpRequest','fetch','out','info',src.slice(src.indexOf("'use strict'"),src.indexOf('function mount()'))+';status=arguments[5];lines=arguments[6];return Object.assign(collect,{remember,combine,raidURL,describeSeason})')(doc,(k,v)=>storage[k]??v,(k,v)=>storage[k]=v,send,api,status,{[team]:{}})
  await run('check');assert.match(status.textContent,new RegExp(team+'기'))
  await run('list');assert.equal(posts.length,0)
  storage['ure_mg'+guild]='a'.repeat(64)
  await run('list');assert.equal(posts[0].magenta.guild,guild);assert.equal(posts[0].records.length,0)
  await run('current');assert.equal(posts[1].records[0].chars[2],'Unit');assert.equal(posts[1].records[0].totalDamage,5e10)
  await run('range');assert.deepEqual(posts[2].records.map(r=>r.season),[35,36])
+ assert.deepEqual(posts[1].bossLevels.entries.map(x=>x.difficulty),[2])
+ assert.ok(posts.slice(1).every(p=>p.records.every(r=>r.day===2&&r.difficulty===2)))
+ empty=true;await run('current');assert.equal(posts.length,3);assert.match(status.textContent,/전송 생략/);empty=false
+ assert.deepEqual(run.describeSeason([{id:1000047,start_ts:1796328000,end_ts:1796846399,caculate_ts:1797105599}],1797200000),['S47 · 종료','2026.12.03 20:00 – 12.09 19:59 UTC'])
  const path=run.raidURL('https://api.blablalink.com/api/game/proxy/Game/GetUnionRaidData')
  assert.ok(path)
  const observed=(g,s,time,records)=>run.remember(path,JSON.stringify({guild_id:g,season_id:s,nikke_area_id:83}),{data:{participate_data:records}},time)
@@ -38,7 +43,7 @@ async function test(team){
  observed(guild,1000035,Date.now(),[row,row])
  observed(guild,0,Date.now()-700000,[row,row])
  assert.equal(run.combine([row],guild,1000036,1).length,1)
- observed(guild,0,Date.now(),[row,{...row,total_damage:11}])
+ observed(guild,0,Date.now(),[...ignored,row,{...row,total_damage:11}])
  await run('current');assert.equal(posts.pop().records.length,2)
  assert.equal(run.combine([row,row],guild,1000036,1).length,3)
  expired=true;await run('current');assert.equal(posts.length,3);assert.match(status.textContent,/시즌 미확인/)
@@ -69,8 +74,8 @@ assert.match(log.textContent,/OFF · 10분/)
 assert.ok(!log.textContent.includes(settings.ure_mg22623))
 console.log('Panel + log OK')
 async function transport(){
- const page={fetch:async()=>({clone:()=>({json:async()=>({data:{participate_data:[{nickname:'mock'}]}})})}),XMLHttpRequest:class{
- open(){} addEventListener(k,fn){this.done=fn} send(){this.status=200;this.responseType='json';this.response={data:{participate_data:[{nickname:'xhr'}]}};this.done()}
+ const page={fetch:async()=>({clone:()=>({json:async()=>({data:{participate_data:[{nickname:'mock',day:1,difficulty:2}]}})})}),XMLHttpRequest:class{
+ open(){} addEventListener(k,fn){this.done=fn} send(){this.status=200;this.responseType='json';this.response={data:{participate_data:[{nickname:'xhr',day:1,difficulty:2}]}};this.done()}
  }}
  const combine=new Function('unsafeWindow',src.slice(src.indexOf("'use strict'"),src.indexOf('async function api'))+';return combine')(page)
  const url='https://api.blablalink.com/api/game/proxy/Game/GetUnionRaidData'
